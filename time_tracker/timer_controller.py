@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Literal
 
 from time_tracker.constants import ActiveSession
 from time_tracker.session_store import clear_active_session, save_active_session
@@ -14,6 +15,22 @@ def format_elapsed(seconds: float) -> str:
     hours, rem = divmod(total, 3600)
     minutes, secs = divmod(rem, 60)
     return f"{hours:02}:{minutes:02}:{secs:02}"
+
+
+def can_discard_session(*, tracking: bool, writing: bool) -> bool:
+    """True si une session active peut être abandonnée sans écriture Excel."""
+    return tracking and not writing
+
+
+def resolve_quit_with_active_session(
+    choice: bool | None,
+) -> Literal["stop_save", "discard", "abort"]:
+    """Mappe askyesnocancel : Oui=enregistrer, Non=abandonner, Annuler=rester."""
+    if choice is True:
+        return "stop_save"
+    if choice is False:
+        return "discard"
+    return "abort"
 
 
 @dataclass
@@ -74,6 +91,19 @@ class TimerState:
         self.active_project = None
         return project, session_start, end_time, elapsed
 
+    def discard_clock(self) -> bool:
+        """Abandonne la session en cours sans données enregistrables.
+
+        Retourne True si une session a été annulée, False si déjà idle.
+        """
+        if not self.tracking:
+            return False
+        self.running = False
+        self.bump_gen()
+        clear_active_session()
+        self.reset_idle()
+        return True
+
     def tick_elapsed(self) -> float:
         if self.start_time is None:
             return self.elapsed
@@ -124,3 +154,4 @@ class TimerState:
         self.accumulated = 0.0
         self.elapsed = 0.0
         self.running = False
+        self.writing = False

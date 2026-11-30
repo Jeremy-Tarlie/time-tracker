@@ -38,10 +38,12 @@ class TrayController:
         on_show: Callable[[], None],
         on_quit: Callable[[], None],
         on_toggle_timer: Callable[[], None] | None = None,
+        on_cancel_session: Callable[[], None] | None = None,
     ) -> None:
         self._on_show = on_show
         self._on_quit = on_quit
         self._on_toggle_timer = on_toggle_timer
+        self._on_cancel_session = on_cancel_session
         self._icon: _TrayIcon | None = None
         self._thread: threading.Thread | None = None
 
@@ -59,6 +61,13 @@ class TrayController:
         if self._on_toggle_timer is not None:
             menu_items.append(
                 MenuItem("Start / Stop", lambda _icon, _item: self._on_toggle_timer()),
+            )
+        if self._on_cancel_session is not None:
+            menu_items.append(
+                MenuItem(
+                    "Annuler la session",
+                    lambda _icon, _item: self._on_cancel_session(),
+                ),
             )
         menu_items.append(MenuItem("Quitter", lambda _icon, _item: self._request_quit()))
         image = _load_tray_image()

@@ -80,7 +80,12 @@ from time_tracker.theme import (
     make_button,
     section_label,
 )
-from time_tracker.timer_controller import TimerState, format_elapsed
+from time_tracker.timer_controller import (
+    TimerState,
+    can_discard_session,
+    format_elapsed,
+    resolve_quit_with_active_session,
+)
 from time_tracker.tray import TrayController
 from time_tracker.updater import (
     UpdateAvailability,
@@ -125,6 +130,8 @@ class TimeTrackerApp:
         self._timer = TimerState()
         self._tray: TrayController | None = None
         self._quitting = False
+        # Bloque stop/discard concurrents pendant un messagebox (mainloop imbriquée).
+        self._session_decision_modal = False
         self._geometry_job: str | None = None
         self._pending_retry_job: str | None = None
         self._global_hotkeys: GlobalHotkeyController | None = None
@@ -140,9 +147,15 @@ class TimeTrackerApp:
         self._retry_btn: tk.Button | None = None
         self._manual_link: tk.Button | None = None
         self._start_at_btn: tk.Button | None = None
+        self._cancel_row: tk.Frame | None = None
+        self._cancel_border: tk.Frame | None = None
+        self._cancel_btn: tk.Button | None = None
+        self._brand: tk.Frame | None = None
+        self._scroll_shell: tk.Frame | None = None
         self._scroll_canvas: tk.Canvas | None = None
         self._scroll_bar: ttk.Scrollbar | None = None
         self._scroll_window: int | None = None
+        self._scrollbar_visible = False
         self._sessions_divider: tk.Frame | None = None
         self._status_dot: tk.Label | None = None
         self._status_wrap: tk.Frame | None = None
@@ -217,10 +230,14 @@ class TimeTrackerApp:
         def schedule_toggle() -> None:
             self.root.after(0, self._tray_toggle_timer)
 
+        def schedule_cancel() -> None:
+            self.root.after(0, self._cancel_session)
+
         self._tray = TrayController(
             on_show=schedule_show,
             on_quit=schedule_quit,
             on_toggle_timer=schedule_toggle,
+            on_cancel_session=schedule_cancel,
         )
         self._tray.start()
 
@@ -432,6 +449,7 @@ class TimeTrackerApp:
 
         brand = tk.Frame(self.root, bg=t.surface)
         brand.pack(fill="x")
+        self._brand = brand
         tk.Frame(brand, bg=t.accent, width=4).pack(side="left", fill="y")
         settings_btn = make_button(
             brand,
@@ -480,6 +498,7 @@ class TimeTrackerApp:
         body = self._build_scrollable_body(t)
         self._body = body
 
+        # Projet / tri / Gérer : toujours visibles (même Détails fermés).
         self._top_row = tk.Frame(body, bg=t.bg)
         self._top_row.pack(fill="x", pady=(0, 8))
         section_label(self._top_row, "Projet").pack(side="left")
@@ -596,6 +615,30 @@ class TimeTrackerApp:
         self.stop_btn.configure(state="disabled")
         self.stop_btn.pack(side="left", fill="x", expand=True)
 
+        self._cancel_row = tk.Frame(body, bg=t.bg)
+        # Contour rouge 1px (Tk n'a pas d'outline natif).
+        self._cancel_border = tk.Frame(self._cancel_row, bg=t.danger, padx=1, pady=1)
+        self._cancel_btn = make_button(
+            self._cancel_border,
+            "Annuler",
+            self._cancel_session,
+            variant="subtle",
+            font_size=9,
+            bold=True,
+            padx=14,
+            pady=6,
+        )
+        self._cancel_btn.configure(
+            state="disabled",
+            bg=t.surface,
+            fg=t.danger,
+            activebackground=t.pill_error_bg,
+            activeforeground=t.danger_dim,
+            disabledforeground=t.muted,
+        )
+        self._cancel_btn.bind("<Enter>", self._on_cancel_hover_enter)
+        self._cancel_btn.bind("<Leave>", self._on_cancel_hover_leave)
+
         self._start_at_btn = make_button(
             body,
             "Démarrer à…",
@@ -689,6 +732,10 @@ class TimeTrackerApp:
         """Corps principal dans un Canvas scrollable (fenêtre réduite)."""
         shell = tk.Frame(self.root, bg=t.bg)
         shell.pack(fill="both", expand=True)
+        self._scroll_shell = shell
+        shell.grid_rowconfigure(0, weight=1)
+        shell.grid_columnconfigure(0, weight=1)
+
         self._scroll_canvas = tk.Canvas(
             shell,
             bg=t.bg,
@@ -701,8 +748,8 @@ class TimeTrackerApp:
             command=self._scroll_canvas.yview,
         )
         self._scroll_canvas.configure(yscrollcommand=self._scroll_bar.set)
-        self._scroll_bar.pack(side="right", fill="y")
-        self._scroll_canvas.pack(side="left", fill="both", expand=True)
+        self._scroll_canvas.grid(row=0, column=0, sticky="nsew")
+        # Scrollbar en column 1 ; affichée seulement si overflow (grid / grid_remove).
 
         body = tk.Frame(self._scroll_canvas, bg=t.bg, padx=20, pady=18)
         self._scroll_window = self._scroll_canvas.create_window(
@@ -722,6 +769,7 @@ class TimeTrackerApp:
         if self._scroll_canvas is None or self._scroll_window is None:
             return
         self._scroll_canvas.itemconfigure(self._scroll_window, width=int(event.width))
+        self._update_scrollbar_visibility()
 
     def _refresh_scroll_region(self) -> None:
         if self._scroll_canvas is None:
@@ -730,9 +778,43 @@ class TimeTrackerApp:
         bbox = self._scroll_canvas.bbox("all")
         if bbox is not None:
             self._scroll_canvas.configure(scrollregion=bbox)
+        self._update_scrollbar_visibility()
+
+    def _content_overflows(self) -> bool:
+        if self._scroll_canvas is None:
+            return False
+        self._scroll_canvas.update_idletasks()
+        bbox = self._scroll_canvas.bbox("all")
+        if bbox is None:
+            return False
+        canvas_h = int(self._scroll_canvas.winfo_height())
+        if canvas_h <= 1:
+            return False
+        content_h = int(bbox[3] - bbox[1])
+        return content_h > canvas_h + 2
+
+    def _update_scrollbar_visibility(self) -> None:
+        if self._scroll_canvas is None or self._scroll_bar is None:
+            return
+        needs_scroll = self._content_overflows()
+        if needs_scroll and not self._scrollbar_visible:
+            self._scroll_bar.grid(row=0, column=1, sticky="ns")
+            self._scrollbar_visible = True
+        elif not needs_scroll and self._scrollbar_visible:
+            self._scroll_bar.grid_remove()
+            self._scrollbar_visible = False
+            self._scroll_canvas.yview_moveto(0)
+
+    def _measure_preferred_height(self) -> int:
+        """Hauteur fenêtre pour afficher tout le contenu sans scroll."""
+        self.root.update_idletasks()
+        brand_h = int(self._brand.winfo_reqheight()) if self._brand is not None else 0
+        body_h = int(self._body.winfo_reqheight()) if self._body is not None else 0
+        # Liseré sous le brand (~1px) + marge de sécurité Windows.
+        return max(_MIN_HEIGHT, brand_h + 1 + body_h + 8)
 
     def _on_mousewheel(self, event: tk.Event[tk.Misc]) -> str | None:
-        if self._scroll_canvas is None:
+        if self._scroll_canvas is None or not self._content_overflows():
             return None
         try:
             if event.widget.winfo_toplevel() is not self.root:
@@ -793,27 +875,23 @@ class TimeTrackerApp:
             self._details_toggle.config(text="▸ Détails" if compact else "▾ Détails")
 
         if compact:
-            if self._top_row is not None:
-                self._top_row.pack_forget()
             if self._details_frame is not None:
                 self._details_frame.pack_forget()
-        else:
-            if self._top_row is not None and self.project_picker is not None:
-                if not bool(self._top_row.winfo_ismapped()):
-                    self._top_row.pack(fill="x", pady=(0, 8), before=self.project_picker)
-            if self._details_frame is not None and self._details_toggle is not None:
-                if not bool(self._details_frame.winfo_ismapped()):
-                    self._details_frame.pack(fill="x", after=self._details_toggle)
-        self.root.minsize(_MIN_WIDTH, _MIN_HEIGHT)
+        elif self._details_frame is not None and self._details_toggle is not None:
+            if not bool(self._details_frame.winfo_ismapped()):
+                self._details_frame.pack(fill="x", after=self._details_toggle)
 
         self._update_retry_button()
+        # Toujours autoriser de réduire la hauteur (scroll + scrollbar si besoin).
+        self.root.minsize(_MIN_WIDTH, _MIN_HEIGHT)
+        self.root.update_idletasks()
         self._refresh_scroll_region()
         if resize:
-            # Hauteur confortable au bascule, puis l'utilisateur peut réduire (scroll).
-            floor = 280 if compact else 560
-            self.root.update_idletasks()
-            needed = max(floor, int(self.root.winfo_reqheight()))
-            self._fit_window_height(needed)
+            preferred = self._measure_preferred_height()
+            screen_h = max(_MIN_HEIGHT, int(self.root.winfo_screenheight()) - 80)
+            # À l'ouverture des détails : agrandir jusqu'en bas du contenu.
+            self._fit_window_height(min(preferred, screen_h))
+            self.root.after_idle(self._refresh_scroll_region)
         if persist:
             self._save_config()
 
@@ -821,12 +899,14 @@ class TimeTrackerApp:
         """Ajuste la hauteur en conservant largeur et position ; sync window_geometry."""
         self.root.update_idletasks()
         width = max(_MIN_WIDTH, self.root.winfo_width())
+        screen_h = max(_MIN_HEIGHT, int(self.root.winfo_screenheight()) - 80)
+        height = max(_MIN_HEIGHT, min(target_height, screen_h))
         current_h = self.root.winfo_height()
-        if abs(current_h - target_height) < 8:
+        if abs(current_h - height) < 8:
             return
         x = self.root.winfo_x()
         y = self.root.winfo_y()
-        geom = f"{width}x{target_height}+{x}+{y}"
+        geom = f"{width}x{height}+{x}+{y}"
         self.root.geometry(geom)
         self.window_geometry = geom
         self._schedule_geometry_save()
@@ -838,6 +918,7 @@ class TimeTrackerApp:
         if event.widget is self.root:
             self.project_picker.close_if_open()
             self._schedule_geometry_save()
+            self._update_scrollbar_visibility()
 
     def _sync_start_enabled(self) -> None:
         if self.tracking or self._writing:
@@ -867,6 +948,7 @@ class TimeTrackerApp:
                 fg=self._MUTED,
                 text="Pause",
             )
+        self._set_cancel_enabled(False)
         self._sync_start_enabled()
 
     def _set_busy_controls(self) -> None:
@@ -877,6 +959,7 @@ class TimeTrackerApp:
             self._pause_btn.config(state="disabled", bg=self._SUBTLE, fg=self._MUTED)
         if self._start_at_btn is not None:
             self._start_at_btn.config(state="disabled")
+        self._set_cancel_enabled(False)
         self._set_project_controls_enabled(False)
 
     def _set_tracking_controls(self) -> None:
@@ -900,7 +983,53 @@ class TimeTrackerApp:
                 )
         if self._start_at_btn is not None:
             self._start_at_btn.config(state="disabled")
+        self._set_cancel_enabled(True)
         self._set_project_controls_enabled(False)
+
+    def _set_cancel_enabled(self, enabled: bool) -> None:
+        if self._cancel_btn is None or self._cancel_row is None or self._cancel_border is None:
+            return
+        t = self._theme
+        if enabled:
+            self._cancel_border.configure(bg=t.danger)
+            self._cancel_btn.config(
+                state="normal",
+                bg=t.surface,
+                fg=t.danger,
+                activebackground=t.pill_error_bg,
+                activeforeground=t.danger_dim,
+                disabledforeground=t.muted,
+            )
+            if self._start_at_btn is not None:
+                self._cancel_row.pack(fill="x", pady=(6, 0), before=self._start_at_btn)
+                self._start_at_btn.pack_configure(pady=(4, 0))
+            else:
+                self._cancel_row.pack(fill="x", pady=(6, 0))
+            self._cancel_border.pack(fill="x")
+            self._cancel_btn.pack(fill="x")
+        else:
+            self._cancel_btn.pack_forget()
+            self._cancel_border.pack_forget()
+            self._cancel_row.pack_forget()
+            self._cancel_btn.config(state="disabled")
+            if self._start_at_btn is not None:
+                self._start_at_btn.pack_configure(pady=(8, 0))
+
+    def _on_cancel_hover_enter(self, _event: object = None) -> None:
+        if self._cancel_btn is None or str(self._cancel_btn.cget("state")) != "normal":
+            return
+        t = self._theme
+        if self._cancel_border is not None:
+            self._cancel_border.configure(bg=t.danger_dim)
+        self._cancel_btn.config(bg=t.pill_error_bg, fg=t.danger_dim)
+
+    def _on_cancel_hover_leave(self, _event: object = None) -> None:
+        if self._cancel_btn is None or str(self._cancel_btn.cget("state")) != "normal":
+            return
+        t = self._theme
+        if self._cancel_border is not None:
+            self._cancel_border.configure(bg=t.danger)
+        self._cancel_btn.config(bg=t.surface, fg=t.danger)
 
     def _format_elapsed(self, seconds: float) -> str:
         return format_elapsed(seconds)
@@ -1044,6 +1173,8 @@ class TimeTrackerApp:
             time.sleep(1)
 
     def _stop(self) -> None:
+        if self._session_decision_modal:
+            return
         if not self.tracking or self.active_project is None:
             return
         project, session_start, end_time, elapsed = self._timer.stop_clock()
@@ -1053,6 +1184,36 @@ class TimeTrackerApp:
 
         notes = self._ask_session_notes()
         self._write_session_async(project, session_start, end_time, notes, elapsed)
+
+    def _cancel_session(self) -> None:
+        if self._session_decision_modal:
+            return
+        if not can_discard_session(tracking=self.tracking, writing=self._writing):
+            return
+        self._session_decision_modal = True
+        try:
+            confirmed = messagebox.askyesno(
+                "Annuler la session",
+                "Abandonner cette session ?\n\n"
+                "Le chronomètre sera remis à zéro et rien ne sera écrit dans Excel.",
+                parent=self.root,
+            )
+        finally:
+            self._session_decision_modal = False
+        if not confirmed:
+            return
+        if not self._timer.discard_clock():
+            return
+        self.timer_label.config(text=self._format_elapsed(0))
+        self._set_idle_controls()
+        self._set_status("Session annulée", kind="idle")
+        logger.info("session.discarded")
+
+        def restore_idle_status() -> None:
+            if not self.tracking and not self._writing:
+                self._set_status("En attente", kind="idle")
+
+        self.root.after(1500, restore_idle_status)
 
     def _write_session_async(
         self,
@@ -1440,19 +1601,36 @@ class TimeTrackerApp:
         if self._quitting:
             return
         if self.tracking:
-            if not messagebox.askyesno(
-                "Quitter",
-                "Session en cours : l'arrêter et l'enregistrer avant de quitter ?",
-                parent=self.root,
-            ):
+            if self._session_decision_modal:
+                return
+            self._session_decision_modal = True
+            try:
+                choice = messagebox.askyesnocancel(
+                    "Quitter",
+                    "Une session est en cours.\n\n"
+                    "Oui = arrêter et enregistrer\n"
+                    "Non = abandonner sans enregistrer\n"
+                    "Annuler = rester ouvert",
+                    parent=self.root,
+                )
+            finally:
+                self._session_decision_modal = False
+            action = resolve_quit_with_active_session(choice)
+            if action == "abort":
                 self._show_window()
                 return
-            self._stop()
-            # Leave quit to user after write; mark quitting after write is complex —
-            # if still tracking after stop kickoff, wait.
-            if self._writing:
-                self.root.after(500, self._quit_app)
-                return
+            if action == "discard":
+                if self._timer.discard_clock():
+                    self.timer_label.config(text=self._format_elapsed(0))
+                    self._set_idle_controls()
+                    logger.info("session.discarded reason=quit")
+            else:
+                self._stop()
+                # Leave quit to user after write; mark quitting after write is complex —
+                # if still tracking after stop kickoff, wait.
+                if self._writing:
+                    self.root.after(500, self._quit_app)
+                    return
         self._quitting = True
         self._cancel_update_jobs()
         self._capture_geometry()
