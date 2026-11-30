@@ -92,7 +92,6 @@ from time_tracker.updater import (
     UpdateCheckResult,
     check_for_update,
     decide_apply_prompt,
-    download_update,
     prepare_and_relaunch,
 )
 from time_tracker.widgets import SearchableDropdown
@@ -1530,24 +1529,22 @@ class TimeTrackerApp:
         if self._update_btn is not None:
             self._update_btn.configure(state="disabled")
 
-        def worker() -> None:
-            try:
-                dest = download_update(availability)
-            except Exception as exc:
-                logger.warning("update.apply_failed reason=%s", type(exc).__name__)
-                self.root.after(0, self._on_update_apply_failed)
-                return
-            if dest is None:
-                self.root.after(0, self._on_update_apply_failed)
-                return
-
-            def finish() -> None:
-                self._finish_apply_update(dest)
-
-            self.root.after(0, finish)
-
         self._set_status("Mise à jour en cours…", kind="busy")
-        threading.Thread(target=worker, daemon=True).start()
+        from time_tracker.update_progress import download_update_with_progress_dialog
+
+        try:
+            dest = download_update_with_progress_dialog(
+                availability,
+                parent=self.root,
+            )
+        except Exception as exc:
+            logger.warning("update.apply_failed reason=%s", type(exc).__name__)
+            self._on_update_apply_failed()
+            return
+        if dest is None:
+            self._on_update_apply_failed()
+            return
+        self._finish_apply_update(dest)
 
     def _finish_apply_update(self, new_path: str) -> None:
         if self._quitting:

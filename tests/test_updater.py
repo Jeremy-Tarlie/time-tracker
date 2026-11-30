@@ -20,9 +20,12 @@ from time_tracker.updater import (
     build_posix_helper_script,
     build_windows_helper_script,
     check_for_update,
+    cleanup_orphan_partials,
     decide_apply_prompt,
     download_to,
     fetch_latest_release,
+    format_byte_size,
+    format_download_progress_label,
     is_newer,
     parse_version,
     try_startup_auto_update,
@@ -344,6 +347,86 @@ class TestDownloadToRedirect(unittest.TestCase):
             self.assertEqual(Path(dest).read_bytes(), b"binary-payload")
 
 
+class TestFormatByteSize(unittest.TestCase):
+    def test_zero_bytes(self) -> None:
+        self.assertEqual(format_byte_size(0), "0 o")
+
+    def test_bytes_under_one_kib(self) -> None:
+        self.assertEqual(format_byte_size(500), "500 o")
+
+    def test_kibibytes_uses_french_comma(self) -> None:
+        self.assertEqual(format_byte_size(2048), "2,0 Ko")
+
+    def test_mebibytes_approx_one_point_five(self) -> None:
+        self.assertEqual(format_byte_size(1_572_864), "1,5 Mo")
+
+
+class TestFormatDownloadProgressLabel(unittest.TestCase):
+    def test_with_total_includes_ratio_and_percent(self) -> None:
+        label = format_download_progress_label(512, 1024)
+        self.assertEqual(label, "512 o / 1,0 Ko · 50 %")
+
+    def test_without_total_shows_bytes_downloaded(self) -> None:
+        self.assertEqual(
+            format_download_progress_label(2048, None),
+            "2,0 Ko téléchargés",
+        )
+
+    def test_zero_total_treated_as_unknown(self) -> None:
+        self.assertEqual(
+            format_download_progress_label(100, 0),
+            "100 o téléchargés",
+        )
+
+
+class TestDownloadToProgress(unittest.TestCase):
+    def test_on_progress_receives_initial_and_growing_sizes(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        url = (
+            "https://github.com/Jeremy-Tarlie/time-tracker/releases/download/v1.7.1/"
+            f"{UPDATE_ASSET_WINDOWS}"
+        )
+        chunks = [b"aaa", b"bbbb", b""]
+        total = sum(len(c) for c in chunks)
+        response = MagicMock()
+        response.status = 200
+        response.getcode.return_value = 200
+        response.geturl.return_value = url
+        response.headers = {"Content-Length": str(total)}
+        response.read.side_effect = list(chunks)
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+
+        progress: list[tuple[int, int | None]] = []
+
+        def _on_progress(bytes_read: int, reported_total: int | None) -> None:
+            progress.append((bytes_read, reported_total))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = str(Path(tmp) / "TimeTracker.exe.new")
+            with patch("time_tracker.updater._open_no_redirect", return_value=response):
+                ok = download_to(
+                    url,
+                    dest,
+                    timeout_s=1.0,
+                    max_bytes=1024,
+                    on_progress=_on_progress,
+                )
+            self.assertTrue(ok)
+            self.assertEqual(Path(dest).read_bytes(), b"aaabbbb")
+
+        self.assertEqual(
+            progress,
+            [
+                (0, total),
+                (3, total),
+                (7, total),
+            ],
+        )
+
+
 class TestBuildHelperScripts(unittest.TestCase):
     def test_windows_helper_contains_pid_move_start_and_old(self) -> None:
         script = build_windows_helper_script(
@@ -360,8 +443,14 @@ class TestBuildHelperScripts(unittest.TestCase):
         self.assertIn(":relaunch", script)
         self.assertIn("Get-Process -Id 4242", script)
         self.assertIn("ping -n 2", script)
-        self.assertIn("ping -n 4", script)
-        self.assertIn("relaunch", script)
+        self.assertIn("ping -n 6", script)
+        self.assertIn("ping -n 11", script)
+        self.assertIn("_MEI*", script)
+        self.assertIn("purge_mei", script)
+        self.assertIn(":try_launch", script)
+        self.assertIn("relaunch_try=", script)
+        self.assertIn("Get-Process -Name 'TimeTracker'", script)
+        self.assertIn("LAUNCH% GEQ 3", script)
         self.assertNotIn("timeout /t", script)
         self.assertNotIn("| find ", script)
         # Relance même après échec : start après le label relaunch.
@@ -382,6 +471,10 @@ class TestBuildHelperScripts(unittest.TestCase):
         self.assertIn(".old.1337", script)
         self.assertIn("update.failed", script)
         self.assertIn(">/dev/null 2>&1 &", script)
+        self.assertIn("sleep 5", script)
+        self.assertIn("sleep 8", script)
+        self.assertIn("relaunch_try=", script)
+        self.assertIn("attempt=", script)
         self.assertNotIn("exit 1", script)
 
 
@@ -407,10 +500,28 @@ class TestUpdateFailureMarker(unittest.TestCase):
             self.assertFalse(has_update_failure_marker(exe))
 
 
+class TestCleanupOrphanPartials(unittest.TestCase):
+    def test_removes_only_update_partials(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "TimeTracker.exe"
+            exe.write_bytes(b"x")
+            orphan = Path(tmp) / "timetracker-update-abc.partial"
+            orphan.write_bytes(b"partial")
+            keep = Path(tmp) / "notes.txt"
+            keep.write_text("keep", encoding="utf-8")
+            cleanup_orphan_partials(str(exe))
+            self.assertFalse(orphan.is_file())
+            self.assertTrue(keep.is_file())
+
+
 class TestTryStartupAutoUpdate(unittest.TestCase):
     def test_skips_when_failure_marker_present(self) -> None:
         with (
             patch("time_tracker.updater.is_frozen", return_value=True),
+            patch("time_tracker.updater.cleanup_orphan_partials"),
             patch("time_tracker.updater.has_update_failure_marker", return_value=True),
             patch("time_tracker.updater.check_for_update") as check,
             patch("time_tracker.updater.prepare_and_relaunch") as prepare,
@@ -422,6 +533,7 @@ class TestTryStartupAutoUpdate(unittest.TestCase):
     def test_up_to_date_removes_stale_new(self) -> None:
         with (
             patch("time_tracker.updater.is_frozen", return_value=True),
+            patch("time_tracker.updater.cleanup_orphan_partials"),
             patch("time_tracker.updater.has_update_failure_marker", return_value=False),
             patch(
                 "time_tracker.updater.check_for_update",

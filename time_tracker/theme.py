@@ -122,6 +122,15 @@ def apply_ttk_theme(style: ttk.Style | None = None, theme: Theme = THEME) -> ttk
         foreground=[("disabled", theme.muted)],
         background=[("readonly", theme.field)],
     )
+    ttk_style.configure(
+        "App.Horizontal.TProgressbar",
+        troughcolor=theme.field,
+        background=theme.accent,
+        bordercolor=theme.border,
+        lightcolor=theme.accent,
+        darkcolor=theme.accent_dim,
+        thickness=12,
+    )
     return ttk_style
 
 
