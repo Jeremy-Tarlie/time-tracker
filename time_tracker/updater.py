@@ -15,6 +15,7 @@ import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import PureWindowsPath
 from typing import Literal, NoReturn, cast
 from urllib.parse import urlparse
 from urllib.response import addinfourl
@@ -429,6 +430,11 @@ def _batch_quote(path: str) -> str:
     return f'"{cleaned}"'
 
 
+def windows_exe_process_name(exe_path: str) -> str:
+    """Nom de process Windows (sans ``.exe``), même si généré sous Linux/CI."""
+    return PureWindowsPath(exe_path).stem
+
+
 def build_windows_helper_script(
     *,
     pid: int,
@@ -452,7 +458,7 @@ def build_windows_helper_script(
     safe_args = [a for a in relaunch_args if a == "--portable"]
     args = " ".join(f'"{a}"' for a in safe_args)
     launch = f"{exe_q} {args}".rstrip()
-    process_name = os.path.splitext(os.path.basename(exe_path))[0]
+    process_name = windows_exe_process_name(exe_path)
     # Attente PID sans console : PowerShell Hidden (pas de timeout/find).
     wait_ps = (
         "powershell -NoProfile -WindowStyle Hidden -Command "

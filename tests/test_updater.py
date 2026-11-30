@@ -29,6 +29,7 @@ from time_tracker.updater import (
     is_newer,
     parse_version,
     try_startup_auto_update,
+    windows_exe_process_name,
 )
 
 
@@ -424,6 +425,20 @@ class TestDownloadToProgress(unittest.TestCase):
                 (3, total),
                 (7, total),
             ],
+        )
+
+
+class TestWindowsExeProcessName(unittest.TestCase):
+    def test_strips_windows_path_and_exe(self) -> None:
+        self.assertEqual(
+            windows_exe_process_name(r"C:\App\TimeTracker.exe"),
+            "TimeTracker",
+        )
+
+    def test_accepts_forward_slashes(self) -> None:
+        self.assertEqual(
+            windows_exe_process_name("C:/App/TimeTracker.exe"),
+            "TimeTracker",
         )
 
 
